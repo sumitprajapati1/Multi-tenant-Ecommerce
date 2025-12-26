@@ -1,0 +1,1051 @@
+# System Design Document (Multi-Tenant)
+## Snacks E-commerce SaaS Platform
+
+---
+
+## 1. System Design Overview
+
+### 1.1 Multi-Tenant System Context Diagram
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           PLATFORM LEVEL                                     │
+│                        (Super Admin Domain)                                  │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│    ┌─────────────┐                           ┌─────────────────────────┐    │
+│    │ Super Admin │                           │   Platform Dashboard    │    │
+│    │   (You)     │◄─────────────────────────►│   - Tenant Management   │    │
+│    └─────────────┘                           │   - Platform Metrics    │    │
+│                                               │   - Billing (Future)    │    │
+│                                               └───────────┬─────────────┘    │
+│                                                           │                  │
+└───────────────────────────────────────────────────────────┼──────────────────┘
+                                                            │
+                                                            ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                              TENANT LEVEL                                    │
+│                        (Isolated per Tenant)                                 │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  ┌─────────────────────────┐        ┌─────────────────────────┐            │
+│  │     TENANT A            │        │     TENANT B            │            │
+│  │  "Mumbai Snacks"        │        │  "Delhi Namkeen"        │            │
+│  │                         │        │                         │            │
+│  │  ┌─────────────────┐   │        │  ┌─────────────────┐   │            │
+│  │  │ Tenant Admin    │   │        │  │ Tenant Admin    │   │            │
+│  │  │ Products/Orders │   │        │  │ Products/Orders │   │            │
+│  │  └─────────────────┘   │        │  └─────────────────┘   │            │
+│  │          │              │        │          │              │            │
+│  │          ▼              │        │          ▼              │            │
+│  │  ┌─────────────────┐   │        │  ┌─────────────────┐   │            │
+│  │  │ Customers A     │   │        │  │ Customers B     │   │            │
+│  │  │ (See only A's   │   │        │  │ (See only B's   │   │            │
+│  │  │  products)      │   │        │  │  products)      │   │            │
+│  │  └─────────────────┘   │        │  └─────────────────┘   │            │
+│  └─────────────────────────┘        └─────────────────────────┘            │
+│                                                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         SHARED INFRASTRUCTURE                                │
+│                    (Single Instance, Multi-Tenant Data)                      │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │                      NestJS Application                               │  │
+│  │  ┌─────────────────────────────────────────────────────────────┐    │  │
+│  │  │                   Tenant Context Middleware                   │    │  │
+│  │  │  • Extract tenant from header/param/JWT                      │    │  │
+│  │  │  • Validate tenant exists and is active                      │    │  │
+│  │  │  • Attach tenant to request context                          │    │  │
+│  │  └─────────────────────────────────────────────────────────────┘    │  │
+│  │                               │                                       │  │
+│  │  ┌─────────────────────────────────────────────────────────────┐    │  │
+│  │  │              API Routes (Tenant-Scoped)                      │    │  │
+│  │  │  ┌────────────┐  ┌────────────┐  ┌────────────┐            │    │  │
+│  │  │  │Super Admin │  │Tenant Admin│  │  Customer  │            │    │  │
+│  │  │  │    API     │  │    API     │  │    API     │            │    │  │
+│  │  │  │(No Tenant) │  │(TenantId)  │  │(TenantId)  │            │    │  │
+│  │  │  └────────────┘  └────────────┘  └────────────┘            │    │  │
+│  │  └─────────────────────────────────────────────────────────────┘    │  │
+│  └──────────────────────────────────────────────────────────────────────┘  │
+│                                     │                                       │
+│  ┌──────────────────────────────────┼───────────────────────────────────┐  │
+│  │                                  ▼                                    │  │
+│  │         ┌────────────────────────────────────────────┐              │  │
+│  │         │               PostgreSQL                    │              │  │
+│  │         │        (Shared DB, tenant_id FK)           │              │  │
+│  │         │                                             │              │  │
+│  │         │  ┌─────────┐ ┌─────────┐ ┌─────────────┐  │              │  │
+│  │         │  │ tenants │ │  users  │ │  products   │  │              │  │
+│  │         │  │         │ │tenant_id│ │  tenant_id  │  │              │  │
+│  │         │  └─────────┘ └─────────┘ └─────────────┘  │              │  │
+│  │         │                                             │              │  │
+│  │         │  ┌─────────┐ ┌─────────┐ ┌─────────────┐  │              │  │
+│  │         │  │categories││ orders  │ │ order_items │  │              │  │
+│  │         │  │tenant_id│ │tenant_id│ │  tenant_id  │  │              │  │
+│  │         │  └─────────┘ └─────────┘ └─────────────┘  │              │  │
+│  │         └────────────────────────────────────────────┘              │  │
+│  │                                  │                                    │  │
+│  │         ┌────────────────────────┴───────────────────┐              │  │
+│  │         │                   Redis                     │              │  │
+│  │         │       (Tenant-Prefixed Cache Keys)         │              │  │
+│  │         │                                             │              │  │
+│  │         │   cart:{tenantId}:{userId}                 │              │  │
+│  │         │   session:{tenantId}:{sessionId}           │              │  │
+│  │         │   cache:{tenantId}:products                │              │  │
+│  │         └────────────────────────────────────────────┘              │  │
+│  └──────────────────────────────────────────────────────────────────────┘  │
+│                                                                              │
+│  ┌──────────────────────────────────────────────────────────────────────┐  │
+│  │                       External Services                               │  │
+│  │  ┌──────────┐  ┌──────────┐  ┌──────────┐  ┌──────────┐            │  │
+│  │  │ AWS S3   │  │   SMTP   │  │  Sentry  │  │ WhatsApp │            │  │
+│  │  │/Cloudinary│  │  Server  │  │ Monitoring│  │   API    │            │  │
+│  │  │          │  │          │  │          │  │ (Future) │            │  │
+│  │  └──────────┘  └──────────┘  └──────────┘  └──────────┘            │  │
+│  └──────────────────────────────────────────────────────────────────────┘  │
+│                                                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 1.2 Multi-Tenant Request Flow
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                         REQUEST PROCESSING FLOW                               │
+└──────────────────────────────────────────────────────────────────────────────┘
+
+  Customer Request                    Tenant Admin Request
+        │                                     │
+        │ GET /products                       │ GET /admin/orders
+        │ X-Tenant-Slug: mumbai               │ Authorization: Bearer <jwt>
+        │                                     │
+        ▼                                     ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                        Tenant Context Middleware                           │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│   Step 1: Extract Tenant Identifier                                        │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ Priority Order:                                                      │ │
+│   │ 1. X-Tenant-Slug header      →  "mumbai"                           │ │
+│   │ 2. ?tenant= query param      →  "mumbai"                           │ │
+│   │ 3. JWT payload.tenantId      →  "uuid-xxx"                         │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                     │
+│   Step 2: Lookup Tenant              ▼                                     │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ SELECT * FROM tenants WHERE slug = 'mumbai' AND status = 'active'  │ │
+│   │                                                                      │ │
+│   │ Cache Result in Redis (5 min TTL):                                  │ │
+│   │ Key: tenant:lookup:mumbai                                           │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                     │
+│   Step 3: Validate Tenant Status     ▼                                     │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ ✓ Tenant exists                                                     │ │
+│   │ ✓ Tenant status = 'active' (not 'suspended')                       │ │
+│   │ ✓ Tenant not expired (check trial_ends_at)                         │ │
+│   │                                                                      │ │
+│   │ If validation fails → 400 Bad Request / 403 Forbidden              │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                      │                                     │
+│   Step 4: Attach to Request Context  ▼                                     │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ request.tenant = {                                                  │ │
+│   │   id: "uuid-abc123",                                                │ │
+│   │   name: "Mumbai Snacks",                                            │ │
+│   │   slug: "mumbai",                                                   │ │
+│   │   status: "active"                                                  │ │
+│   │ }                                                                    │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                                                            │
+└────────────────────────────────────────┬──────────────────────────────────┘
+                                         │
+                                         ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                            JWT Auth Guard                                  │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│   For Protected Routes:                                                    │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ 1. Extract Bearer token from Authorization header                   │ │
+│   │ 2. Verify JWT signature                                             │ │
+│   │ 3. Decode payload: { userId, tenantId, role }                       │ │
+│   │ 4. Lookup user, verify isActive                                     │ │
+│   │ 5. Attach user to request                                           │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                                                            │
+└────────────────────────────────────────┬──────────────────────────────────┘
+                                         │
+                                         ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                            Tenant Guard                                    │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│   Cross-Tenant Access Prevention:                                          │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ 1. If user.role === 'super_admin' → ALLOW (skip check)             │ │
+│   │ 2. Compare: user.tenantId === request.tenant.id                    │ │
+│   │ 3. If mismatch → 403 Forbidden                                     │ │
+│   │ 4. If match → ALLOW                                                 │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                                                            │
+└────────────────────────────────────────┬──────────────────────────────────┘
+                                         │
+                                         ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                            Roles Guard                                     │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│   Role-Based Access Control:                                               │
+│   ┌─────────────────────────────────────────────────────────────────────┐ │
+│   │ Check @Roles() decorator on route handler                           │ │
+│   │                                                                      │ │
+│   │ Example: @Roles('tenant_admin', 'tenant_staff')                     │ │
+│   │ → user.role must be in ['tenant_admin', 'tenant_staff']            │ │
+│   │                                                                      │ │
+│   │ If not allowed → 403 Forbidden                                      │ │
+│   └─────────────────────────────────────────────────────────────────────┘ │
+│                                                                            │
+└────────────────────────────────────────┬──────────────────────────────────┘
+                                         │
+                                         ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                          Controller Handler                                │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│   @Get('products')                                                         │
+│   findAll(@CurrentTenant() tenant: Tenant) {                              │
+│     return this.productsService.findAll(tenant.id);                       │
+│   }                                                                        │
+│                                                                            │
+└────────────────────────────────────────┬──────────────────────────────────┘
+                                         │
+                                         ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                             Service Layer                                  │
+├───────────────────────────────────────────────────────────────────────────┤
+│                                                                            │
+│   findAll(tenantId: string) {                                              │
+│     return this.productRepository.find({                                   │
+│       where: { tenantId, isActive: true }   // ALWAYS filter by tenantId │
+│     });                                                                    │
+│   }                                                                        │
+│                                                                            │
+└───────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Architectural Layers (Multi-Tenant)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         Presentation Layer                                   │
+│  • REST API Controllers (Super Admin / Tenant Admin / Customer)             │
+│  • Request/Response DTOs with tenantId validation                           │
+│  • Swagger documentation with tenant headers                                 │
+│  • Input validation (class-validator)                                        │
+└────────────────────────────────────────┬────────────────────────────────────┘
+                                         │
+┌────────────────────────────────────────▼────────────────────────────────────┐
+│                          Application Layer                                   │
+│  • Tenant Context Middleware (extract & validate tenant)                    │
+│  • JWT Auth Guard                                                            │
+│  • Tenant Guard (cross-tenant prevention)                                   │
+│  • Roles Guard (RBAC)                                                        │
+│  • Response Interceptor (add tenantId to logs)                              │
+│  • Exception Filter (sanitize tenant info in errors)                        │
+└────────────────────────────────────────┬────────────────────────────────────┘
+                                         │
+┌────────────────────────────────────────▼────────────────────────────────────┐
+│                            Domain Layer                                      │
+│  • Business Logic (all services receive tenantId parameter)                 │
+│  • Domain Models (entities extend BaseTenantEntity)                         │
+│  • Tenant-scoped business rules                                              │
+│  • Use cases: scope all operations to tenant                                │
+└────────────────────────────────────────┬────────────────────────────────────┘
+                                         │
+┌────────────────────────────────────────▼────────────────────────────────────┐
+│                         Infrastructure Layer                                 │
+│  • TypeORM Repositories (all queries include tenant_id WHERE)              │
+│  • Redis Client (tenant-prefixed keys)                                      │
+│  • S3/Cloudinary (tenant-prefixed folders)                                  │
+│  • Email Service (tenant branding in templates)                             │
+│  • Monitoring (tenant tags on errors/logs)                                  │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 3. Module Dependency Graph (Multi-Tenant)
+
+```
+                           ┌──────────────────┐
+                           │    AppModule     │
+                           └────────┬─────────┘
+                                    │
+          ┌─────────────────────────┼─────────────────────────┐
+          │                         │                         │
+   ┌──────▼──────┐          ┌───────▼───────┐         ┌──────▼──────┐
+   │   Config    │          │   Database    │         │    Redis    │
+   │   Module    │          │    Module     │         │   Module    │
+   └──────┬──────┘          └───────┬───────┘         └──────┬──────┘
+          │                         │                         │
+          └────────────┬────────────┴─────────────────────────┘
+                       │
+              ┌────────▼────────┐
+              │  Tenant Module  │ ◄──── NEW: Core Multi-Tenant
+              │  - TenantEntity │
+              │  - TenantService│
+              │  - TenantGuard  │
+              │  - TenantMiddleware
+              └────────┬────────┘
+                       │
+        ┌──────────────┼──────────────────┐
+        │              │                  │
+ ┌──────▼──────┐ ┌─────▼─────┐   ┌───────▼───────┐
+ │ Auth Module │ │Queue Module│   │ Common Module │
+ │ - JWT+Tenant│ │ (RabbitMQ)│   │ - BaseTenant  │
+ │ - Login    │ │           │   │   Entity      │
+ └──────┬──────┘ └─────┬─────┘   │ - Decorators  │
+        │              │          └───────┬───────┘
+        └──────┬───────┴──────────────────┘
+               │
+ ┌─────────────┼─────────────────────────────────────────┐
+ │             │                                         │
+ │   ┌─────────▼─────────┐       ┌──────────────────┐   │
+ │   │ Super Admin Module│       │   Users Module   │   │
+ │   │ - Tenant CRUD     │       │ - UserEntity     │   │
+ │   │ - Platform Metrics│       │   (+ tenantId)   │   │
+ │   │ - Impersonation   │       │ - UserService    │   │
+ │   └───────────────────┘       └────────┬─────────┘   │
+ │                                        │             │
+ │   ┌────────────────────────────────────┴───────┐     │
+ │   │                                            │     │
+ │   │   ┌──────────────────┐  ┌──────────────┐  │     │
+ │   │   │Categories Module │  │Products Module│ │     │
+ │   │   │ (+ tenantId)     │  │ (+ tenantId) │  │     │
+ │   │   └────────┬─────────┘  └───────┬──────┘  │     │
+ │   │            │                    │         │     │
+ │   │            └────────┬───────────┘         │     │
+ │   │                     │                     │     │
+ │   │   ┌─────────────────┼─────────────────┐   │     │
+ │   │   │                 │                 │   │     │
+ │   │   │  ┌──────────────▼─────┐   ┌───────▼───────┐ │
+ │   │   │  │   Cart Module     │   │ Orders Module │ │
+ │   │   │  │ (Redis + tenantId)│   │ (+ tenantId)  │ │
+ │   │   │  └──────────────────┘    └───────┬───────┘ │
+ │   │   │                                  │         │
+ │   │   │        ┌─────────────────────────┴───┐     │
+ │   │   │        │                             │     │
+ │   │   │  ┌─────▼─────────────┐  ┌───────────▼───┐ │
+ │   │   │  │Notifications Module│ │ Admin Module │  │
+ │   │   │  │ (Tenant Branding) │  │(Tenant-Scoped)│ │
+ │   │   │  └───────────────────┘  └───────────────┘ │
+ │   │   │                                           │
+ │   │   │  ┌───────────────────┐  ┌───────────────┐ │
+ │   │   │  │ File Upload Module│  │Payments Module│ │
+ │   │   │  │ (Tenant Folders)  │  │   (Future)    │ │
+ │   │   │  └───────────────────┘  └───────────────┘ │
+ │   └───────────────────────────────────────────────┘ │
+ └─────────────────────────────────────────────────────┘
+```
+
+---
+
+## 4. Data Architecture (Multi-Tenant)
+
+### 4.1 Database Schema Design
+
+```sql
+-- ============================================================
+-- TENANT TABLE (Master)
+-- ============================================================
+CREATE TABLE tenants (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name VARCHAR(200) NOT NULL,
+    slug VARCHAR(100) UNIQUE NOT NULL,
+    subdomain VARCHAR(100) UNIQUE NOT NULL,
+    domain VARCHAR(255) UNIQUE,
+    
+    -- Business Details
+    owner_name VARCHAR(100),
+    owner_email VARCHAR(255) UNIQUE NOT NULL,
+    owner_phone VARCHAR(15),
+    business_address TEXT,
+    
+    -- Branding
+    logo_url VARCHAR(500),
+    primary_color VARCHAR(7),
+    secondary_color VARCHAR(7),
+    
+    -- Plan & Status
+    plan_type VARCHAR(20) DEFAULT 'basic',
+    status VARCHAR(20) DEFAULT 'active',
+    trial_ends_at TIMESTAMP,
+    
+    -- Limits
+    max_products INTEGER DEFAULT 100,
+    max_orders_per_month INTEGER DEFAULT 500,
+    
+    -- Timestamps
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    
+    -- Metadata
+    settings JSONB DEFAULT '{}'::jsonb
+);
+
+CREATE INDEX idx_tenants_slug ON tenants(slug);
+CREATE INDEX idx_tenants_subdomain ON tenants(subdomain);
+CREATE INDEX idx_tenants_status ON tenants(status);
+
+-- ============================================================
+-- USERS TABLE (Tenant-Scoped)
+-- ============================================================
+CREATE TABLE users (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID REFERENCES tenants(id) ON DELETE CASCADE,
+    email VARCHAR(255),
+    phone VARCHAR(15) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    role VARCHAR(20) NOT NULL DEFAULT 'customer',
+    is_active BOOLEAN DEFAULT true,
+    refresh_token TEXT,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    
+    -- Unique within tenant
+    UNIQUE(tenant_id, email),
+    UNIQUE(tenant_id, phone)
+);
+
+CREATE INDEX idx_users_tenant ON users(tenant_id);
+CREATE INDEX idx_users_tenant_email ON users(tenant_id, email);
+CREATE INDEX idx_users_tenant_phone ON users(tenant_id, phone);
+
+-- ============================================================
+-- CATEGORIES TABLE (Tenant-Scoped)
+-- ============================================================
+CREATE TABLE categories (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    name VARCHAR(100) NOT NULL,
+    slug VARCHAR(100) NOT NULL,
+    description TEXT,
+    image_url VARCHAR(500),
+    is_active BOOLEAN DEFAULT true,
+    sort_order INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    
+    -- Unique within tenant
+    UNIQUE(tenant_id, slug)
+);
+
+CREATE INDEX idx_categories_tenant ON categories(tenant_id);
+CREATE INDEX idx_categories_tenant_slug ON categories(tenant_id, slug);
+CREATE INDEX idx_categories_tenant_active ON categories(tenant_id, is_active);
+
+-- ============================================================
+-- PRODUCTS TABLE (Tenant-Scoped)
+-- ============================================================
+CREATE TABLE products (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    category_id UUID NOT NULL REFERENCES categories(id) ON DELETE RESTRICT,
+    name VARCHAR(200) NOT NULL,
+    slug VARCHAR(200) NOT NULL,
+    description TEXT,
+    image_url VARCHAR(500),
+    base_price DECIMAL(10,2) NOT NULL,
+    is_active BOOLEAN DEFAULT true,
+    in_stock BOOLEAN DEFAULT true,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    
+    -- Unique within tenant
+    UNIQUE(tenant_id, slug)
+);
+
+CREATE INDEX idx_products_tenant ON products(tenant_id);
+CREATE INDEX idx_products_tenant_category ON products(tenant_id, category_id);
+CREATE INDEX idx_products_tenant_slug ON products(tenant_id, slug);
+CREATE INDEX idx_products_tenant_active_stock ON products(tenant_id, is_active, in_stock);
+
+-- ============================================================
+-- PRODUCT VARIANTS TABLE (Tenant-Scoped)
+-- ============================================================
+CREATE TABLE product_variants (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    product_id UUID NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+    name VARCHAR(100) NOT NULL,
+    size VARCHAR(50),
+    price DECIMAL(10,2) NOT NULL,
+    is_active BOOLEAN DEFAULT true,
+    stock_quantity INTEGER DEFAULT 0,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_variants_tenant ON product_variants(tenant_id);
+CREATE INDEX idx_variants_tenant_product ON product_variants(tenant_id, product_id);
+
+-- ============================================================
+-- ORDERS TABLE (Tenant-Scoped)
+-- ============================================================
+CREATE TABLE orders (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    order_number VARCHAR(50) NOT NULL,
+    user_id UUID REFERENCES users(id) ON DELETE SET NULL,
+    status VARCHAR(20) NOT NULL DEFAULT 'pending',
+    source VARCHAR(20) NOT NULL,
+    customer_name VARCHAR(100) NOT NULL,
+    customer_phone VARCHAR(15) NOT NULL,
+    customer_area VARCHAR(100),
+    notes TEXT,
+    total_amount DECIMAL(10,2) NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW(),
+    confirmed_at TIMESTAMP,
+    fulfilled_at TIMESTAMP,
+    cancelled_at TIMESTAMP,
+    cancellation_reason TEXT,
+    
+    -- Unique within tenant
+    UNIQUE(tenant_id, order_number)
+);
+
+CREATE INDEX idx_orders_tenant ON orders(tenant_id);
+CREATE INDEX idx_orders_tenant_status ON orders(tenant_id, status);
+CREATE INDEX idx_orders_tenant_created ON orders(tenant_id, created_at DESC);
+CREATE INDEX idx_orders_tenant_user ON orders(tenant_id, user_id);
+
+-- ============================================================
+-- ORDER ITEMS TABLE (Tenant-Scoped)
+-- ============================================================
+CREATE TABLE order_items (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+    order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    product_id UUID REFERENCES products(id) ON DELETE SET NULL,
+    variant_id UUID REFERENCES product_variants(id) ON DELETE SET NULL,
+    product_name VARCHAR(200) NOT NULL,
+    variant_name VARCHAR(100),
+    price DECIMAL(10,2) NOT NULL,
+    quantity INTEGER NOT NULL,
+    created_at TIMESTAMP DEFAULT NOW()
+);
+
+CREATE INDEX idx_order_items_tenant ON order_items(tenant_id);
+CREATE INDEX idx_order_items_tenant_order ON order_items(tenant_id, order_id);
+```
+
+---
+
+### 4.2 Redis Data Structure (Tenant-Scoped)
+
+```
+# ============================================================
+# TENANT LOOKUP CACHE
+# ============================================================
+Key Pattern: tenant:lookup:{slug}
+TTL: 5 minutes
+Value: JSON {
+  id: "uuid",
+  name: "Mumbai Snacks",
+  slug: "mumbai",
+  status: "active",
+  planType: "basic",
+  maxProducts: 100
+}
+
+# ============================================================
+# SESSION STORAGE (Tenant-Scoped)
+# ============================================================
+Key Pattern: session:{tenantId}:{sessionId}
+TTL: 7 days
+Value: JSON {
+  userId: "uuid",
+  role: "customer",
+  tenantId: "uuid",
+  createdAt: "timestamp"
+}
+
+# ============================================================
+# CART STORAGE (Tenant-Scoped)
+# ============================================================
+Key Pattern: cart:{tenantId}:{userId}
+Alternative: cart:{tenantId}:session:{sessionId}  (guest cart)
+TTL: 7 days
+Value: JSON {
+  items: [
+    {
+      id: "uuid",
+      productId: "uuid",
+      variantId: "uuid",
+      productName: "Mumbai Mix",
+      variantName: "500g",
+      price: 150.00,
+      quantity: 2,
+      imageUrl: "https://..."
+    }
+  ],
+  totalAmount: 300.00,
+  updatedAt: "timestamp"
+}
+
+# ============================================================
+# RATE LIMITING (Tenant-Scoped)
+# ============================================================
+Key Pattern: ratelimit:{tenantId}:{ip}:{endpoint}
+TTL: 1 minute
+Value: Request count (integer)
+
+Note: Per-tenant rate limits allow fair usage across tenants
+
+# ============================================================
+# PRODUCT CACHE (Tenant-Scoped)
+# ============================================================
+Key Pattern: cache:{tenantId}:products:list
+TTL: 15 minutes
+Value: JSON array of products
+
+Key Pattern: cache:{tenantId}:product:{slug}
+TTL: 15 minutes
+Value: JSON product with variants
+
+# ============================================================
+# CATEGORY CACHE (Tenant-Scoped)
+# ============================================================
+Key Pattern: cache:{tenantId}:categories
+TTL: 1 hour
+Value: JSON array of active categories
+```
+
+---
+
+### 4.3 RabbitMQ Queue Design (Tenant-Aware)
+
+```
+Exchange: snacks.direct (Direct Exchange)
+
+Queues:
+  1. email_queue
+     - Routing Key: email.send
+     - Durable: true
+     - Messages: {
+         tenantId: "uuid",
+         type: "order_notification",
+         to: "admin@tenant.com",
+         templateData: { orderNumber, items, total },
+         tenantBranding: { logoUrl, primaryColor, name }
+       }
+     
+  2. notification_queue
+     - Routing Key: notification.send
+     - Durable: true
+     - Messages: {
+         tenantId: "uuid",
+         type: "new_order",
+         adminId: "uuid",
+         data: { orderId, customerName }
+       }
+       
+  3. order_processing_queue
+     - Routing Key: order.process
+     - Durable: true
+     - Messages: {
+         tenantId: "uuid",
+         orderId: "uuid",
+         action: "confirm" | "fulfill" | "cancel"
+       }
+       
+  4. image_processing_queue
+     - Routing Key: image.process
+     - Durable: true
+     - Messages: {
+         tenantId: "uuid",
+         imageUrl: "s3://...",
+         operations: ["resize", "compress"]
+       }
+
+Dead Letter Exchange: snacks.dlx
+Dead Letter Queue: failed_jobs_queue
+```
+
+---
+
+## 5. Security Architecture (Multi-Tenant)
+
+### 5.1 Authentication Flow (Tenant-Aware)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    TENANT-AWARE AUTHENTICATION FLOW                          │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────┐                                                    ┌─────────────┐
+│ Client  │                                                    │   Backend   │
+└────┬────┘                                                    └──────┬──────┘
+     │                                                                │
+     │ POST /auth/login                                              │
+     │ Headers: X-Tenant-Slug: mumbai                                │
+     │ Body: { phone: "9876543210", password: "secret" }            │
+     ├───────────────────────────────────────────────────────────────►│
+     │                                                                │
+     │                               1. Lookup tenant by slug "mumbai"
+     │                               2. Verify tenant status = 'active'
+     │                               3. Find user WHERE tenant_id = X
+     │                                  AND phone = '9876543210'
+     │                               4. Verify password hash
+     │                               5. Generate JWT with tenantId
+     │                                                                │
+     │ 200 OK                                                        │
+     │ {                                                              │
+     │   accessToken: "eyJhbG...",     ◄─── Contains: {             │
+     │   refreshToken: "eyJhbG...",         sub: userId,            │
+     │   user: {                            tenantId: uuid,         │
+     │     id, name, role                   role: "customer"        │
+     │   },                                }                         │
+     │   tenant: {                                                   │
+     │     id, name, slug, logoUrl                                  │
+     │   }                                                           │
+     │ }                                                              │
+     │◄───────────────────────────────────────────────────────────────┤
+     │                                                                │
+     │ Subsequent Request:                                           │
+     │ GET /orders/my-orders                                         │
+     │ Authorization: Bearer eyJhbG...                               │
+     ├───────────────────────────────────────────────────────────────►│
+     │                                                                │
+     │                               1. Decode JWT → extract tenantId
+     │                               2. Query orders WHERE tenant_id = X
+     │                                  AND user_id = Y
+     │                               3. Return ONLY this tenant's data
+     │                                                                │
+     │ 200 OK + Orders (tenant-scoped)                               │
+     │◄───────────────────────────────────────────────────────────────┤
+```
+
+---
+
+### 5.2 Role-Based Access Control (Multi-Tenant)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         ROLE HIERARCHY & PERMISSIONS                         │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+SUPER_ADMIN (Platform Owner - No tenantId)
+├── Manage all tenants (CRUD)
+├── View platform-wide metrics
+├── Suspend/activate tenants
+├── Access any tenant's data (for support)
+├── Impersonate tenant admins
+└── Cannot: Place orders, manage specific tenant products directly
+
+TENANT_ADMIN (Shop Owner - Has tenantId)
+├── Full access to their tenant's:
+│   ├── Products (CRUD)
+│   ├── Categories (CRUD)
+│   ├── Orders (view, confirm, fulfill, cancel)
+│   ├── Inventory (update stock)
+│   └── Dashboard & metrics
+├── Manage tenant staff
+└── Cannot: Access other tenants, platform settings
+
+TENANT_STAFF (Shop Staff - Has tenantId)
+├── Limited access to their tenant's:
+│   ├── Orders (view, confirm, fulfill)
+│   ├── Products (view, update stock)
+│   └── Dashboard (view only)
+└── Cannot: Create/delete products, manage staff
+
+CUSTOMER (End User - Has tenantId)
+├── Browse their tenant's products
+├── Manage their cart
+├── Place orders
+├── View their order history
+└── Cannot: Access admin features, other tenants
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           PERMISSION MATRIX                                  │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                          │ SuperAdmin │TenantAdmin│TenantStaff│ Customer   │
+├──────────────────────────┼────────────┼───────────┼───────────┼────────────┤
+│ Manage Tenants           │     ✓      │     ✗     │     ✗     │     ✗      │
+│ Create Tenant Admin      │     ✓      │     ✗     │     ✗     │     ✗      │
+│ View All Tenants Data    │     ✓      │     ✗     │     ✗     │     ✗      │
+├──────────────────────────┼────────────┼───────────┼───────────┼────────────┤
+│ Create Products          │     ✗      │     ✓     │     ✗     │     ✗      │
+│ Update Products          │     ✗      │     ✓     │     ✗     │     ✗      │
+│ Delete Products          │     ✗      │     ✓     │     ✗     │     ✗      │
+│ Update Stock             │     ✗      │     ✓     │     ✓     │     ✗      │
+├──────────────────────────┼────────────┼───────────┼───────────┼────────────┤
+│ View Orders              │     ✗      │     ✓     │     ✓     │  Own only  │
+│ Confirm Orders           │     ✗      │     ✓     │     ✓     │     ✗      │
+│ Fulfill Orders           │     ✗      │     ✓     │     ✓     │     ✗      │
+│ Cancel Orders            │     ✗      │     ✓     │     ✗     │     ✗      │
+├──────────────────────────┼────────────┼───────────┼───────────┼────────────┤
+│ Browse Products          │     ✗      │     ✓     │     ✓     │     ✓      │
+│ Add to Cart              │     ✗      │     ✗     │     ✗     │     ✓      │
+│ Place Order              │     ✗      │     ✗     │     ✗     │     ✓      │
+└──────────────────────────┴────────────┴───────────┴───────────┴────────────┘
+```
+
+---
+
+### 5.3 Security Measures (Multi-Tenant)
+
+| Layer | Security Control | Multi-Tenant Consideration |
+|-------|------------------|---------------------------|
+| **Tenant Isolation** | tenant_id on all queries | Every DB query MUST include WHERE tenant_id = X |
+| **Data Leakage** | Guard validation | TenantGuard verifies user.tenantId === resource.tenantId |
+| **Cross-Tenant Access** | 404 for wrong tenant | Return 404 (not 403) to prevent ID enumeration |
+| **Cache Poisoning** | Tenant-prefixed keys | Redis keys include tenantId to prevent cross-tenant cache access |
+| **File Access** | Tenant folders | S3 paths: tenants/{tenantId}/products/image.jpg |
+| **Logs & Monitoring** | Tenant tagging | Every log entry includes tenantId for filtering |
+| **Rate Limiting** | Per-tenant limits | Each tenant has independent rate limit counter |
+| **Audit Trail** | Super admin logging | Log when super admin accesses tenant data |
+
+---
+
+## 6. Scalability & Performance (Multi-Tenant)
+
+### 6.1 Performance Optimization
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    MULTI-TENANT PERFORMANCE LAYERS                           │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  Layer 1: Tenant-Scoped Caching                                              │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ • Tenant lookup cache (5 min TTL) - avoid DB hit on every request     │ │
+│  │ • Per-tenant product cache (15 min TTL)                               │ │
+│  │ • Per-tenant category cache (1 hour TTL)                              │ │
+│  │ • Cache invalidation on update (per tenant only)                      │ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+│  Layer 2: Database Optimization                                              │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ • Composite indexes: (tenant_id, slug), (tenant_id, status)           │ │
+│  │ • All queries use tenant_id as first filter condition                 │ │
+│  │ • Connection pooling (shared across tenants)                          │ │
+│  │ • Consider partitioning by tenant_id for large scale                  │ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+│  Layer 3: Per-Tenant Resource Limits                                         │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ • max_products per tenant (prevent one tenant from overwhelming DB)   │ │
+│  │ • max_orders_per_month (fair usage enforcement)                       │ │
+│  │ • Per-tenant rate limiting (prevent noisy neighbor)                   │ │
+│  │ • Plan-based limits (basic < premium < enterprise)                    │ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+│  Layer 4: Tenant Isolation for Hot Tenants (Future)                          │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ • Identify high-traffic tenants via metrics                           │ │
+│  │ • Move hot tenants to dedicated infrastructure                        │ │
+│  │ • Separate read replicas for large tenants                           │ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 6.2 Scalability Strategy
+
+**Current Phase (MVP):**
+- Single server, shared database
+- Redis for caching and cart
+- Up to 50 tenants comfortably
+
+**Growth Phase (50-500 tenants):**
+- Horizontal scaling: Multiple app servers + load balancer
+- Read replicas for database
+- Dedicated Redis cluster
+- Consider moving files to CDN
+
+**Enterprise Phase (500+ tenants):**
+- Database sharding by tenant_id ranges
+- Separate infrastructure for enterprise tenants
+- Multi-region deployment
+- Kubernetes for orchestration
+
+---
+
+## 7. Monitoring & Observability (Multi-Tenant)
+
+### 7.1 Logging (Tenant-Aware)
+
+```
+Every log entry includes tenantId for filtering:
+
+{
+  "level": "info",
+  "message": "Order created",
+  "tenantId": "uuid-abc123",      ◄── Tenant identifier
+  "tenantSlug": "mumbai",         ◄── Human-readable
+  "orderId": "uuid-xyz789",
+  "userId": "uuid-user123",
+  "totalAmount": 450.00,
+  "timestamp": "2024-12-23T10:00:00.000Z",
+  "context": "OrdersService"
+}
+
+Log Query Examples:
+- Show all errors for tenant "mumbai": tenantSlug:mumbai AND level:error
+- Show order creation across all tenants: message:"Order created"
+- Debug specific tenant: tenantId:uuid-abc123
+```
+
+---
+
+### 7.2 Error Tracking (Sentry - Tenant Tags)
+
+```
+Sentry.setTag("tenantId", tenant.id);
+Sentry.setTag("tenantSlug", tenant.slug);
+Sentry.setUser({ id: user.id, tenantId: tenant.id });
+
+Benefits:
+- Filter errors by tenant
+- Identify which tenants have the most issues
+- Quickly isolate tenant-specific bugs
+- Super admin can investigate per-tenant errors
+```
+
+---
+
+### 7.3 Metrics (Per-Tenant)
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        PLATFORM METRICS DASHBOARD                            │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│  Platform Overview (Super Admin)                                             │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ Total Tenants: 47        Active: 42    Suspended: 2    Trial: 3      │ │
+│  │ Total Orders Today: 1,234                                             │ │
+│  │ Total Customers: 8,567                                                │ │
+│  │ API Error Rate: 0.02%                                                 │ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+│  Per-Tenant Breakdown                                                        │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ Tenant          │ Orders Today │ Customers │ Products │ Status        │ │
+│  │ Mumbai Snacks   │     87       │   1,234   │    45    │ Active        │ │
+│  │ Delhi Namkeen   │     52       │     892   │    38    │ Active        │ │
+│  │ Pune Fresh      │      3       │      45   │    12    │ Trial (5 days)│ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+│  Tenant-Specific Dashboard (Tenant Admin sees only their data)               │
+│  ┌────────────────────────────────────────────────────────────────────────┐ │
+│  │ Your Store: Mumbai Snacks                                             │ │
+│  │ Pending Orders: 12                                                    │ │
+│  │ Today's Revenue: ₹8,450                                              │ │
+│  │ Low Stock Products: 3                                                 │ │
+│  │ This Week's Orders: 245                                               │ │
+│  └────────────────────────────────────────────────────────────────────────┘ │
+│                                                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+### 7.4 Health Checks
+
+```
+GET /health
+
+Response:
+{
+  "status": "healthy",
+  "timestamp": "2024-12-23T10:00:00.000Z",
+  "services": {
+    "database": "connected",
+    "redis": "connected",
+    "rabbitmq": "connected"
+  },
+  "metrics": {
+    "uptime": "5d 12h 34m",
+    "memoryUsage": "256MB / 1GB",
+    "activeTenants": 42,
+    "requestsPerMinute": 450
+  }
+}
+
+GET /health/tenant/{tenantId} (Super Admin only)
+
+Response:
+{
+  "tenantId": "uuid-abc123",
+  "tenantName": "Mumbai Snacks",
+  "status": "active",
+  "metrics": {
+    "productCount": 45,
+    "orderCountThisMonth": 892,
+    "orderLimit": 500,
+    "usagePercentage": 178   // Over limit!
+  },
+  "lastActivity": "2024-12-23T09:58:00.000Z"
+}
+```
+
+---
+
+## 8. Data Isolation Verification Checklist
+
+```
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                     TENANT ISOLATION TEST CHECKLIST                          │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                              │
+│ Database Layer                                                               │
+│ [ ] Every table (except tenants) has tenant_id FK                           │
+│ [ ] All indexes include tenant_id as first column                           │
+│ [ ] No query returns data without tenant_id filter                          │
+│ [ ] findById methods validate tenantId ownership                            │
+│                                                                              │
+│ API Layer                                                                    │
+│ [ ] TenantContextMiddleware runs on all routes                              │
+│ [ ] TenantGuard validates user.tenantId === resource.tenantId               │
+│ [ ] 404 returned for cross-tenant access (not 403)                          │
+│ [ ] JWT contains tenantId that cannot be modified                           │
+│                                                                              │
+│ Cache Layer                                                                  │
+│ [ ] All Redis keys prefixed with tenantId                                   │
+│ [ ] Cache invalidation scoped to tenant                                     │
+│ [ ] Cart data includes tenantId in key                                      │
+│                                                                              │
+│ File Storage                                                                 │
+│ [ ] S3 keys include tenantId folder                                         │
+│ [ ] No direct access to other tenant's files                                │
+│                                                                              │
+│ Test Scenarios                                                               │
+│ [ ] Tenant A admin cannot list Tenant B products                            │
+│ [ ] Tenant A customer cannot see Tenant B products                          │
+│ [ ] Cross-tenant product ID access returns 404                              │
+│ [ ] Cross-tenant order access returns 404                                   │
+│ [ ] Login with email from wrong tenant fails                                │
+│ [ ] Cart items cannot mix products from different tenants                   │
+│                                                                              │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+**End of System Design Document**
